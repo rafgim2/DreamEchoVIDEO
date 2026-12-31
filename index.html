@@ -113,6 +113,8 @@
     let pin = null;
     let ws, pc, piano;
     let pendingCandidates = [];
+    let roomCount = 0;
+    let signalQueue = Promise.resolve();
     let realAudioTrack, silentAudioTrack, audioSender;
     let pressingTalk = false, remoteSpeaking = false;
     let midiAccess, midiInputs = [], midiOutputs = [], midiOutDevice, midiInDevice, midiChannel;
@@ -157,19 +159,25 @@
         setupSampler();
       };
 
-      ws.onmessage = async ({ data }) => {
+      ws.onmessage = ({ data }) => { signalQueue = signalQueue.then(async () => {
         const msg = JSON.parse(typeof data === 'string' ? data : await data.text());
         switch (msg.type) {
           case 'stats':
-            oyentesEl.textContent = `Oyentes conectados: ${msg.clients}`;
-            // al detectar dos clientes, volvemos a disparar la conexión WebRTC
-            if (msg.clients >= 2) {
-              statusEl.textContent = 'Alumno conectado. Iniciando llamada…';
-              startWebRTC();
+            roomCount = msg.clients;
+            oyentesEl.textContent = `Oyentes conectados: ${roomCount}`;
+            if (roomCount !== 2) {
+              resetPeer();
+              statusEl.textContent = roomCount > 2 ? 'Sala ocupada. Usa otro PIN.' : 'Esperando al otro participante…';
+            } else if (!pc) {
+              statusEl.textContent = 'Preparando conexión directa…';
+              await startWebRTC();
             }
             break;
           case 'signal':
-            if (msg.pin !== pin) return;
+            if (msg.pin !== pin || roomCount !== 2) return;
+            if (typeof msg.talk === 'boolean') {
+              remoteSpeaking = msg.talk; updateMicState(); return;
+            }
             if (msg.offer) {
               await applyRemoteDescription(msg.offer);
               const ans = await pc.createAnswer();
@@ -186,10 +194,10 @@
             updateMicState();
             break;
         }
-      };
+      }).catch(e => { console.warn('DreamEcho señalización:',e); statusEl.textContent = 'No se pudo negociar la conexión. Vuelve a entrar.'; }); };
 
       ws.onerror = () => { statusEl.textContent = 'Error en la conexión.'; };
-      ws.onclose = () => { statusEl.textContent = 'Conexión cerrada.'; };
+      ws.onclose = () => { roomCount = 0; resetPeer(); statusEl.textContent = 'Conexión cerrada.'; };
     }
 
     pinBtn.addEventListener('click', connectWithPin);
@@ -210,8 +218,36 @@
     }
 
     function sendMessage(obj) {
-      obj.pin = pin;
-      ws.send(JSON.stringify(obj));
+      if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({...obj, pin}));
+    }
+
+    function resetPeer() {
+      const old = pc;
+      pc = null; midiChannel = null; pendingCandidates = []; remoteSpeaking = false;
+      
+      if (old) { old.getSenders().forEach(s => s.track?.stop()); old.close(); }
+      realAudioTrack?.stop(); realAudioTrack = null;
+      audioSender = null;
+      localVideo.srcObject = null; remoteVideo.srcObject = null;
+    }
+
+    function setPeerStatus(connection) {
+      if (pc !== connection) return;
+      if (connection.connectionState === 'connected') {
+        statusEl.textContent = midiChannel?.readyState === 'open' ? 'Conexión directa establecida. MIDI preparado.' : 'Audio/vídeo conectado; preparando MIDI…';
+      } else if (connection.connectionState === 'failed') {
+        statusEl.textContent = 'Conexión directa fallida. Algunas redes necesitan un servidor TURN; vuelve a entrar o prueba otra red.';
+      } else if (connection.connectionState === 'disconnected') {
+        statusEl.textContent = 'Conexión directa interrumpida.';
+      }
+    }
+
+    function bindMidiChannel(channel) {
+      midiChannel = channel;
+      const connection = pc;
+      channel.onopen = () => setPeerStatus(connection);
+      channel.onclose = () => { if (pc === connection) statusEl.textContent = 'Canal MIDI cerrado.'; };
+      channel.onmessage = ({ data }) => { if (pc === connection && roomCount === 2) handleMidiMessage(JSON.parse(data)); };
     }
 
     function createSilentAudioTrack() {
@@ -245,13 +281,13 @@
 
     ['mousedown','touchstart'].forEach(e => talkBtn.addEventListener(e, () => {
       pressingTalk = true;
-      sendMessage({ type:'talk', speaking: true });
+      sendMessage({ type:'signal', talk:true });
       talkBtn.style.background = 'red';
       updateMicState();
     }));
     ['mouseup','mouseleave','touchend','touchcancel'].forEach(e => talkBtn.addEventListener(e, () => {
       pressingTalk = false;
-      sendMessage({ type:'talk', speaking: false });
+      sendMessage({ type:'signal', talk:false });
       talkBtn.style.background = '';
       updateMicState();
     }));
@@ -262,11 +298,12 @@
         pc.close();
       }
       pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+      const connection = pc;
+      pc.onconnectionstatechange = () => setPeerStatus(connection);
       pc.onicecandidate = ({ candidate }) => {
         if (candidate) sendMessage({ type:'signal', candidate });
       };
-      midiChannel = pc.createDataChannel('midi', { ordered: true });
-      midiChannel.onmessage = ({ data }) => handleMidiMessage(JSON.parse(data));
+      bindMidiChannel(pc.createDataChannel('midi', { ordered: true }));
 
       await initLocalVideo();
 
@@ -279,8 +316,7 @@
       };
       pc.ondatachannel = ev => {
         if (ev.channel.label === 'midi') {
-          midiChannel = ev.channel;
-          midiChannel.onmessage = ({ data }) => handleMidiMessage(JSON.parse(data));
+          bindMidiChannel(ev.channel);
         }
       };
     }
@@ -315,7 +351,7 @@
           midiInDevice = selIn.value ? midiInputs[+selIn.value] : null;
           if (midiInDevice) {
             midiInDevice.onmidimessage = ({ data }) => {
-              if (midiChannel && midiChannel.readyState === 'open') {
+              if (roomCount === 2 && midiChannel && midiChannel.readyState === 'open') {
                 midiChannel.send(JSON.stringify({ data: Array.from(data) }));
               }
             };
