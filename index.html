@@ -112,6 +112,7 @@
   <script>
     let pin = null;
     let ws, pc, piano;
+    let pendingCandidates = [];
     let realAudioTrack, silentAudioTrack, audioSender;
     let pressingTalk = false, remoteSpeaking = false;
     let midiAccess, midiInputs = [], midiOutputs = [], midiOutDevice, midiInDevice, midiChannel;
@@ -170,14 +171,14 @@
           case 'signal':
             if (msg.pin !== pin) return;
             if (msg.offer) {
-              await pc.setRemoteDescription(new RTCSessionDescription(msg.offer));
+              await applyRemoteDescription(msg.offer);
               const ans = await pc.createAnswer();
               await pc.setLocalDescription(ans);
               sendMessage({ type:'signal', answer: pc.localDescription });
             } else if (msg.answer) {
-              await pc.setRemoteDescription(new RTCSessionDescription(msg.answer));
+              await applyRemoteDescription(msg.answer);
             } else if (msg.candidate) {
-              await pc.addIceCandidate(new RTCIceCandidate(msg.candidate));
+              await receiveCandidate(msg.candidate);
             }
             break;
           case 'talk':
@@ -192,6 +193,21 @@
     }
 
     pinBtn.addEventListener('click', connectWithPin);
+
+    async function applyRemoteDescription(description) {
+      await pc.setRemoteDescription(new RTCSessionDescription(description));
+      while (pendingCandidates.length) {
+        await pc.addIceCandidate(new RTCIceCandidate(pendingCandidates.shift()));
+      }
+    }
+
+    async function receiveCandidate(candidate) {
+      if (!pc || !pc.remoteDescription) {
+        pendingCandidates.push(candidate);
+        return;
+      }
+      await pc.addIceCandidate(new RTCIceCandidate(candidate));
+    }
 
     function sendMessage(obj) {
       obj.pin = pin;
@@ -246,6 +262,9 @@
         pc.close();
       }
       pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+      pc.onicecandidate = ({ candidate }) => {
+        if (candidate) sendMessage({ type:'signal', candidate });
+      };
       midiChannel = pc.createDataChannel('midi', { ordered: true });
       midiChannel.onmessage = ({ data }) => handleMidiMessage(JSON.parse(data));
 
@@ -255,9 +274,6 @@
       await pc.setLocalDescription(offer);
       sendMessage({ type:'signal', offer: pc.localDescription });
 
-      pc.onicecandidate = ({ candidate }) => {
-        if (candidate) sendMessage({ type:'signal', candidate });
-      };
       pc.ontrack = ev => {
         remoteVideo.srcObject = ev.streams[0];
       };
